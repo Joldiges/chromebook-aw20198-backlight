@@ -1,0 +1,11 @@
+#!/bin/bash
+# systemd-sleep hook: re-initialize AW20198 backlight after resume from suspend
+# Installed to /usr/lib/systemd/system-sleep/aw20198-backlight
+
+case "$1" in
+  post)
+    # Small delay to let the EC settle after resume
+    sleep 0.5
+    /usr/local/bin/aw20198-backlight
+    ;;
+esac

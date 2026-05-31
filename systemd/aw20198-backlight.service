@@ -1,0 +1,15 @@
+[Unit]
+Description=AW20198 keyboard backlight — Lenovo Gaming Chromebook 16 (taniks)
+Documentation=https://github.com/Joldiges/chromebook-aw20198-backlight
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/aw20198-backlight
+# Uncomment to customize color/brightness at boot:
+#ExecStart=/usr/local/bin/aw20198-backlight --brightness 75
+#ExecStart=/usr/local/bin/aw20198-backlight --brightness 80 --rgb 255 64 0
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""
+aw20198-backlight — Keyboard backlight controller for Lenovo Gaming Chromebook 16 (taniks)
+
+Controls the AW20198 RGB LED controller via ChromeOS EC I2C passthrough.
+Works around a bug in MrChromebox EC firmware where rgbkbd_count=0 prevents
+the Linux kernel's cros_ec_rgbkbd driver from initializing the hardware.
+
+Supported hardware:
+  - Lenovo IdeaPad Gaming Chromebook 16 IAU7 (EC codename: taniks)
+  - Possibly other Chromebooks with AW20198 and MrChromebox firmware
+
+Usage:
+  sudo aw20198-backlight                         # full brightness white
+  sudo aw20198-backlight --brightness 60         # 60% white
+  sudo aw20198-backlight --rgb 255 64 0          # orange
+  sudo aw20198-backlight --off                   # turn off
+
+See README.md for full documentation.
+"""
+
+import argparse
+import fcntl
+import struct
+import sys
+import time
+
+DEVICE = "/dev/cros_ec"
+EC_CMD_I2C_PASSTHRU = 0x009E
+EC_I2C_FLAG_READ = (1 << 15)
+IOCXCMD = 0xC014EC00
+EC_HEADER_FMT = "IIIII"
+EC_HEADER_SIZE = 20
+
+# AW20198 location on the EC I2C bus
+I2C_PORT = 3
+I2C_ADDR = 0x20
+
+# AW20198 register map (from ChromiumOS EC driver: coreboot/chrome-ec driver/led/aw20198.h)
+REG_PAGE   = 0xF0  # Page select register (global, outside all pages)
+PAGE_FUNC  = 0xC0  # Function/config page
+PAGE_PWM   = 0xC1  # PWM brightness page  (198 bytes: channels 0x00-0xC5)
+PAGE_SCALE = 0xC2  # Current scale page   (198 bytes: channels 0x00-0xC5)
+
+# Function page registers
+REG_GCR  = 0x00  # Global config: bits[7:4]=SWSEL (SW lines-1), bit0=enable
+REG_GCC  = 0x01  # Global current control: 0x00=off, 0xFF=max
+REG_RSTN = 0x2F  # Reset: write 0xAE to reset; reads back chip ID (0x71)
+
+RESET_MAGIC  = 0xAE
+CHIP_ID      = 0x71
+
+# taniks hardware: 11 SW scan columns × 6 CS rows = 66 LEDs × 3 channels = 198
+# SWSEL = number_of_SW_lines - 1 = 11 - 1 = 10 = 0xA
+SWSEL        = 10
+NUM_LEDS     = 66
+NUM_CHANNELS = 198  # 66 LEDs × 3 (R, G, B)
+WRITE_CHUNK  = 28   # max safe bytes per EC I2C transaction
+
+GCR_INIT = (SWSEL << 4) | 0x01  # SWSEL=0xA in bits[7:4], enable in bit0 → 0xA1
+
+
+# ── EC / I2C primitives ────────────────────────────────────────────────────────
+
+def _ec_ioctl(fd, cmd, outdata=b"", insize=0):
+    buf = bytearray(EC_HEADER_SIZE + max(len(outdata), insize, 1))
+    struct.pack_into(EC_HEADER_FMT, buf, 0, 0, cmd, len(outdata), insize, 0)
+    buf[EC_HEADER_SIZE:EC_HEADER_SIZE + len(outdata)] = outdata
+    try:
+        fcntl.ioctl(fd, IOCXCMD, buf)
+    except OSError as e:
+        return None, None, e
+    result = struct.unpack_from(EC_HEADER_FMT, buf)[4]
+    return result, bytes(buf[EC_HEADER_SIZE:EC_HEADER_SIZE + insize]), None
+
+
+def i2c_write(fd, reg, *values):
+    """Write one or more bytes starting at `reg`."""
+    payload = struct.pack("<BBHH", I2C_PORT, 1, I2C_ADDR, 1 + len(values))
+    payload += bytes([reg] + list(values))
+    result, data, err = _ec_ioctl(fd, EC_CMD_I2C_PASSTHRU, payload, 2)
+    return not err and result == 0 and (not data or data[0] == 0)
+
+
+def i2c_read(fd, reg, length=1):
+    """Read `length` bytes starting at `reg`. Returns bytes or None on error."""
+    payload = struct.pack("<BBHHHH",
+                         I2C_PORT, 2,
+                         I2C_ADDR, 1,
+                         I2C_ADDR | EC_I2C_FLAG_READ, length)
+    payload += bytes([reg])
+    result, data, err = _ec_ioctl(fd, EC_CMD_I2C_PASSTHRU, payload, 2 + length)
+    if err or result != 0 or not data or data[0] != 0:
+        return None
+    return data[2:2 + length]
+
+
+def i2c_write_block(fd, start_reg, data):
+    """Write a large block in safe-sized chunks."""
+    for offset in range(0, len(data), WRITE_CHUNK):
+        chunk = data[offset:offset + WRITE_CHUNK]
+        payload = struct.pack("<BBHH", I2C_PORT, 1, I2C_ADDR, 1 + len(chunk))
+        payload += bytes([start_reg + offset] + list(chunk))
+        result, rdata, err = _ec_ioctl(fd, EC_CMD_I2C_PASSTHRU, payload, 2)
+        if err or result != 0 or (rdata and rdata[0] != 0):
+            return False
+    return True
+
+
+def set_page(fd, page):
+    return i2c_write(fd, REG_PAGE, page)
+
+
+# ── High-level operations ─────────────────────────────────────────────────────
+
+def reset_chip(fd):
+    """Soft-reset the AW20198 and return the chip ID byte."""
+    set_page(fd, PAGE_FUNC)
+    i2c_write(fd, REG_RSTN, RESET_MAGIC)
+    time.sleep(0.01)
+    set_page(fd, PAGE_FUNC)
+    result = i2c_read(fd, REG_RSTN)
+    return result[0] if result else None
+
+
+def enable(fd, brightness=100, r=255, g=255, b=255):
+    """
+    Initialize the AW20198 and set all LEDs to the given color and brightness.
+
+    brightness: 0–100 (percentage)
+    r, g, b:    0–255 per channel
+    """
+    scale = brightness / 100.0
+    pwm_r = round(r * scale)
+    pwm_g = round(g * scale)
+    pwm_b = round(b * scale)
+
+    chip_id = reset_chip(fd)
+    if chip_id is None:
+        raise RuntimeError("No response from AW20198 — is this a taniks Chromebook?")
+    if chip_id != CHIP_ID:
+        # Warn but continue; chip ID might differ across board revisions
+        print(f"Warning: unexpected chip ID 0x{chip_id:02X} (expected 0x{CHIP_ID:02X})",
+              file=sys.stderr)
+
+    # Configure scan lines and enable chip
+    set_page(fd, PAGE_FUNC)
+    i2c_write(fd, REG_GCR, GCR_INIT)   # SWSEL=10, enable=1
+    i2c_write(fd, REG_GCC, 0xFF)        # max global current
+
+    # Set per-channel current scaling (max, uniform)
+    set_page(fd, PAGE_SCALE)
+    i2c_write_block(fd, 0x00, bytes([0xFF] * NUM_CHANNELS))
+
+    # Set PWM brightness with desired color
+    set_page(fd, PAGE_PWM)
+    i2c_write_block(fd, 0x00, bytes([pwm_r, pwm_g, pwm_b] * NUM_LEDS))
+
+
+def disable(fd):
+    """Turn off all LEDs by setting global current to zero."""
+    set_page(fd, PAGE_FUNC)
+    i2c_write(fd, REG_GCC, 0x00)
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────────
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Control AW20198 keyboard backlight on Lenovo Gaming Chromebook 16 (taniks)"
+    )
+    parser.add_argument(
+        "--brightness", "-b", type=int, default=100, metavar="PCT",
+        help="Brightness 0–100%% (default: 100)"
+    )
+    parser.add_argument(
+        "--rgb", "-c", type=int, nargs=3, default=[255, 255, 255],
+        metavar=("R", "G", "B"),
+        help="RGB color 0–255 each (default: 255 255 255 = white)"
+    )
+    parser.add_argument(
+        "--off", action="store_true",
+        help="Turn off the keyboard backlight"
+    )
+    parser.add_argument(
+        "--device", default=DEVICE, metavar="PATH",
+        help=f"ChromeOS EC device (default: {DEVICE})"
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    if not 0 <= args.brightness <= 100:
+        print("Error: --brightness must be 0–100", file=sys.stderr)
+        sys.exit(1)
+    if args.rgb and not all(0 <= v <= 255 for v in args.rgb):
+        print("Error: RGB values must be 0–255", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        fd = open(args.device, "r+b", buffering=0)
+    except PermissionError:
+        print(f"Error: cannot open {args.device} — run with sudo", file=sys.stderr)
+        sys.exit(1)
+    except FileNotFoundError:
+        print(f"Error: {args.device} not found — is cros_ec loaded?", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        if args.off:
+            disable(fd)
+            print("Keyboard backlight: off")
+        else:
+            r, g, b = args.rgb
+            enable(fd, args.brightness, r, g, b)
+            print(f"Keyboard backlight: brightness={args.brightness}%  "
+                  f"rgb=({r},{g},{b})")
+    finally:
+        fd.close()
+
+
+if __name__ == "__main__":
+    main()
