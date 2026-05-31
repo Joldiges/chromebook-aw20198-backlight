@@ -4,6 +4,12 @@
 
 If you're running Fedora, Ubuntu, Arch, or any other Linux distribution on this machine and the keyboard backlight **never turns on** — even though `sysfs` writes appear to succeed — this tool fixes it permanently.
 
+--- 
+
+## **Dislaimer**:  This was entirely debugged and written by AI.
+GitHub Copilot CLI was used with Sonnet 4.6. 
+Honestly... I'm astounded it barely consumed my tokens/requests - given it was running for a couple hours to figure out.  Scary or exciting, I'm not sure which.
+
 ---
 
 ## The problem
